@@ -26,6 +26,7 @@
   }
 
   add('设置', ['Settings', 'Configuración', 'Paramètres', 'Einstellungen', '設定', '설정', 'Configurações', 'Настройки', 'सेटिंग्स', 'الإعدادات', 'Pengaturan']);
+  add('设备管理器', ['Device Manager', 'Administrador de dispositivos', 'Gestionnaire d’appareils', 'Geräte-Manager', 'デバイスマネージャー', '기기 관리자', 'Gerenciador de dispositivos', 'Диспетчер устройств', 'डिवाइस मैनेजर', 'مدير الأجهزة', 'Pengelola Perangkat']);
   add('应用', ['App', 'Aplicación', 'Application', 'App', 'アプリ', '앱', 'Aplicativo', 'Приложение', 'ऐप', 'التطبيق', 'Aplikasi']);
   add('常用与安装', ['General & Installation', 'General e instalación', 'Général et installation', 'Allgemein und Installation', '一般・インストール', '일반 및 설치', 'Geral e instalação', 'Основные и установка', 'सामान्य और इंस्टॉलेशन', 'عام والتثبيت', 'Umum & Instalasi']);
   add('显示与窗口', ['Display & Windows', 'Pantalla y ventanas', 'Affichage et fenêtres', 'Anzeige und Fenster', '画面・ウィンドウ', '디스플레이 및 창', 'Tela e janelas', 'Экран и окна', 'डिस्प्ले और विंडो', 'العرض والنوافذ', 'Tampilan & Jendela']);
@@ -115,6 +116,7 @@
   // —— 泰语（th）：键是中文原文，缺失时回退到 app.js 里的英文 ——
   const thaiCatalog = {
     "设置": "การตั้งค่า",
+    "设备管理器": "ตัวจัดการอุปกรณ์",
     "应用": "แอป",
     "常用与安装": "ทั่วไปและการติดตั้ง",
     "显示与窗口": "การแสดงผลและหน้าต่าง",

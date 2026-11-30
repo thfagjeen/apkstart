@@ -25,7 +25,10 @@ const AVD_NAME = 'apkstart';
  * 老用户的 Android 14 继续用原来的 `apkstart`（数据原样保留，绝不改名），
  * 更高版本用 `apkstart<API>`（例如 apkstart36）。
  */
-const avdNameFor = (api) => (Number(api) >= 35 ? `${AVD_NAME}${api}` : AVD_NAME);
+const avdNameFor = (api, deviceId = store.getSettings().activeDevice) => {
+  const base = deviceId && deviceId !== 'default' ? `${AVD_NAME}-${deviceId}` : AVD_NAME;
+  return Number(api) >= 35 ? `${base}${api}` : base;
+};
 const SNAPSHOT_NAME = 'apkstart';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -294,6 +297,21 @@ class EmulatorEngine {
     return pids.size;
   }
 
+  /**
+   * 某台设备（任一 Android 版本的 AVD）是否还有 emulator/qemu 进程在跑。
+   * 按命令行里的 `-avd <名字>` 匹配；查不了就抛错，调用方不得当成「没在跑」。
+   * @param {string} base 不带版本后缀的 AVD 名（avdNameFor(34, id)）
+   */
+  isDeviceRunning(base) {
+    if (process.platform !== 'win32') return Promise.resolve(false);
+    const script = `$ErrorActionPreference = 'Stop'; @(Get-CimInstance Win32_Process | Where-Object { `
+      + `$_.Name -match '^(qemu|emulator)' -and $_.CommandLine -match '-avd\\s+\\W?${base}\\d*(?![\\w-])' }).Count`;
+    return new Promise((resolve, reject) => {
+      execFile('powershell.exe', ['-NoProfile', '-Command', script], { windowsHide: true, timeout: 20000 },
+        (err, out) => (err ? reject(err) : resolve(Number(String(out).trim()) > 0)));
+    });
+  }
+
   /** 5554~5620 里是否有 emulator 控制台端口在监听（连接被拒会立刻返回，代价极小） */
   async _anyEmulatorPortAlive() {
     const net = require('net');
@@ -446,7 +464,7 @@ class EmulatorEngine {
     // 注意：这里只作废**快照**，绝不能顺手 -wipe-data —— 用户数据里是已装的应用和存档。
     const key = `${doctor.snapshotKey({
       dataMB, emulatorVersion: this._emuVersion || '', api, tag,
-    }, choice.dir)}|${screen.w}x${screen.h}@${screen.dpi}`;
+    }, choice.dir)}|${screen.w}x${screen.h}@${screen.dpi}${this._fps() === 60 ? '' : `|${this._fps()}hz`}`;
     const keyFile = path.join(avdDir, 'snapshot.key');
     let prevKey = '';
     try { prevKey = fs.readFileSync(keyFile, 'utf8').trim(); } catch (_) { /* 首次 */ }
@@ -496,6 +514,7 @@ class EmulatorEngine {
       'hw.lcd.width=' + screen.w,
       'hw.lcd.height=' + screen.h,
       'hw.lcd.density=' + screen.dpi,
+      'hw.lcd.vsync=' + this._fps(),
       'hw.mainKeys=no',
       'ShowDeviceFrame=no',
       `PlayStore.enabled=${choice.compat}`,
@@ -644,6 +663,12 @@ class EmulatorEngine {
     return v;
   }
 
+  /** 屏幕刷新率，超出范围的手改值一律当 60 */
+  _fps() {
+    const v = Math.round(Number(this.settings?.engine?.fps) || 60);
+    return v >= 30 && v <= 240 ? v : 60;
+  }
+
   buildArgs({
     headless = true, accel = 'auto', port = 5554,
     gpu = 'software', memoryMB = 2048, cores = 2,
@@ -687,6 +712,7 @@ class EmulatorEngine {
     // 显式声明不限速：默认值虽然是 full，但某些 -gpu / -net 组合下会被带上
     // 模拟器的保守配置，视频类应用（红果、抖音）首屏就会明显慢半拍。
     args.push('-netdelay', 'none', '-netspeed', 'full');
+    if (this._fps() !== 60) args.push('-vsync-rate', String(this._fps()));
     // 系统语言：默认简体中文。
     // 实测 `-prop persist.sys.locale=zh-CN` 完全无效 —— 模拟器会拦截 persist.sys.*
     // 这类受保护属性，ro.product.locale 又被镜像 build.prop 覆盖；guest 里 getprop

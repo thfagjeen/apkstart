@@ -3995,6 +3995,7 @@ function bindEvents() {
   });
 
   $('btnSettings').addEventListener('click', openSettings);
+  $('btnDevices').addEventListener('click', () => window.apkstart.devices.open());
   // 0.6.2：内置手册从标题栏和「关于」页都能直接打开
   $('btnManual')?.addEventListener('click', () => openManual({ topic: 'overview', reason: 'toolbar' }));
   $('btnOpenManual')?.addEventListener('click', () => openManual({ topic: 'overview', reason: 'about' }));
