@@ -14,10 +14,11 @@ const path = require('path');
 const { AdbClient, isUnauthorizedError } = require('./adb');
 const store = require('./store');
 const { Provisioner } = require('./provision');
-const { EmulatorEngine } = require('./emulator');
+const { EmulatorEngine, avdNameFor } = require('./emulator');
 const doctor = require('./doctor');
 const container = require('./container');
 const backends = require('./backends');
+const devices = require('./devices');
 
 const LOG_DIR = path.join(store.DATA_DIR, 'logs');
 const MONITOR_PORT = 5556;
@@ -651,6 +652,12 @@ class Runtime {
   }
 
   async prepare(client) {
+    // 设备管理器里填的厂商/型号 → Android「设备名称」（devices.guestName 已过滤掉引号等字符）
+    const deviceName = devices.guestName(this.settings.activeDevice);
+    if (deviceName && deviceName !== this._deviceName) {
+      await client.shell(`settings put global device_name '${deviceName}'`, { timeout: 8000 })
+        .then(() => { this._deviceName = deviceName; }).catch(() => {});
+    }
     if (!this._freeformReady) {
       try { this._freeformReady = await client.ensureFreeform(); } catch (_) { /* ignore */ }
     }
@@ -975,6 +982,8 @@ class Runtime {
    * 避免两边各判断一次「没在线」后各自拉起一台模拟器（AVD 锁冲突 + 双倍内存）。
    */
   async ensure({ onLog = () => {} } = {}) {
+    // 正在换设备/复制设备时先等它结束，免得半路把旧机器又拉起来
+    if (this._deviceOp) return this._deviceOp.catch(() => {}).then(() => this.ensure({ onLog }));
     if (this._ensurePromise) return this._ensurePromise;
     const p = this._ensureInner({ onLog });
     this._ensurePromise = p;
@@ -1084,6 +1093,57 @@ class Runtime {
     } catch (e) {
       return { ok: false, error: e.message };
     }
+  }
+
+  // ---------------- 设备管理 ----------------
+
+  /**
+   * 独占执行一项设备操作（切换 / 复制 / 删除 / 改配置），期间 ensure() 排队。
+   * stop=true 时先停机，并确认当前设备的进程真的没了，否则抛错、fn 不执行。
+   * fn 里不能调用 ensure()（会自己等自己）。
+   */
+  async deviceOp(fn, { stop = true } = {}) {
+    if (this._deviceOp) throw new Error('DEVICE_BUSY');
+    const run = (async () => {
+      if (this._ensurePromise) await this._ensurePromise.catch(() => {});
+      if (stop) await this._stopDevice();
+      const result = await fn();
+      if (stop) this._forgetDeviceState();
+      return result;
+    })();
+    this._deviceOp = run;
+    try { return await run; } finally { this._deviceOp = null; }
+  }
+
+  async _stopDevice() {
+    const base = avdNameFor(34, this.settings.activeDevice);
+    const running = () => this.emulator.isDeviceRunning(base);
+    await this.stop();
+    // 上次 ApkStart 留下、本进程还没接管的模拟器：接管后才能正常关机
+    if (await running()) {
+      await this.adoptExisting().catch(() => null);
+      await this.stop();
+    }
+    for (let i = 0; i < 20 && await running(); i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    if (await running()) throw new Error('DEVICE_STILL_RUNNING');
+  }
+
+  /** 「本次开机已经做过」之类的缓存都属于上一台设备 */
+  _forgetDeviceState() {
+    this._chineseReady = false;
+    this._deviceName = '';
+    this._freeformReady = false;
+    this._lastNetwork = null;
+    this._activeApps.clear();
+    this._tombstoned.clear();
+    this.emulator.snapshotWorthSaving = null;
+    this.emulator.wipePending = false;
+    this.emulator._forceWipe = false;
+    this.emulator._coldBoot = false;
+    this.provisioner._apiMemo = null;
   }
 
   // ---------------- 应用级容器会话 ----------------
@@ -1232,7 +1292,8 @@ class Runtime {
     //   - wm density 覆盖为 190（720 宽 → sw606dp ≥ 600dp 才走平板排版）
     // 这两项一旦丢失，会退回手机形态 —— 正是「平板模式不稳定」的表现。
     // 这里做一次轻量校验，缺哪个补哪个（都是幂等命令，正常情况不写）。
-    const densityWanted = (this.settings.display || {}).tabletMode !== false ? 190 : null;
+    const densityWanted = (this.settings.display || {}).tabletMode !== false
+      && !(Number(this.settings.engine.lcdDensity) > 0) ? 190 : null;
     let ignoreOk = true;
     if (wantLand) {
       const win = await c.shell('dumpsys window | grep -oE "mSetIgnoreOrientationRequest=(true|false)"', { timeout: 8000 }).catch(() => '');
@@ -1397,7 +1458,8 @@ class Runtime {
       }
       // 用户数据镜像被删后，用户侧「已安装 app」的记录也要清掉，
       // 否则桌面/启动器还显示着其实已不存在的 app。
-      try { store.saveApps([]); } catch (_) { /* ignore */ }
+      // 应用清单是所有设备共用的：只有一台设备时才能跟着清
+      try { if (devices.list().length === 1) store.saveApps([]); } catch (_) { /* ignore */ }
       return { ok: true, reclaimed, avdDir };
     } catch (e) {
       return { ok: false, reclaimed: 0, avdDir: '', error: e.message };

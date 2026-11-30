@@ -29,7 +29,10 @@ function guestAutoRotate() {
 const TABLET_DENSITY = 190;
 function tabletDensity() {
   try {
-    return (store.getSettings().display || {}).tabletMode !== false ? String(TABLET_DENSITY) : 'reset';
+    const s = store.getSettings();
+    // 设备自己指定了 DPI 时以面板密度为准，平板排版不能盖掉它
+    if (Number((s.engine || {}).lcdDensity) > 0) return 'reset';
+    return (s.display || {}).tabletMode !== false ? String(TABLET_DENSITY) : 'reset';
   } catch (_) {
     return String(TABLET_DENSITY);
   }

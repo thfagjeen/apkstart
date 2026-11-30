@@ -139,6 +139,17 @@ contextBridge.exposeInMainWorld('apkstart', {
     },
   },
 
+  // 设备管理器（独立窗口）
+  devices: {
+    open: () => invoke('devices:open'),
+    list: () => invoke('devices:list'),
+    create: (name, preset) => invoke('devices:create', { name, preset }),
+    save: (id, input, restart) => invoke('devices:save', { id, input, restart }),
+    switchTo: (id) => invoke('devices:switch', { id }),
+    clone: (id, name) => invoke('devices:clone', { id, name }),
+    remove: (id) => invoke('devices:remove', { id }),
+  },
+
   // 安卓系统设置（WiFi / 音量 / 显示 / 动画 / 权限 …）
   android: {
     status: () => invoke('android:status'),

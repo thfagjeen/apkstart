@@ -228,7 +228,10 @@ function chooseProfile({
     : autoDataMB;
 
   const gpus = gpuCandidates(emulatorVersion);
-  const gpu = overrides.gpuMode && gpus.includes(overrides.gpuMode) ? overrides.gpuMode : gpus[0];
+  // 设备管理器的「软件渲染」：老版 emulator 没有 software 这个名字，换成它认识的软件后端
+  const wantGpu = overrides.gpuMode === 'software' && !gpus.includes('software')
+    ? gpus.find((g) => /swiftshader/.test(g)) : overrides.gpuMode;
+  const gpu = wantGpu && gpus.includes(wantGpu) ? wantGpu : gpus[0];
 
   // 渲染分辨率：auto 时按加速状态选（软件模拟降到 540x960 保流畅）
   // 横屏优先：横屏是由「物理面板尺寸」决定的，必须写进 AVD 并重启才生效，
@@ -246,6 +249,8 @@ function chooseProfile({
       return { w, h, dpi: short <= 540 ? 240 : (short <= 720 ? 320 : 420) };
     })()
     : lcdFor({ accelOk, landscape: wantLandscape });
+  const wantDpi = Number((settings && settings.engine && settings.engine.lcdDensity) || 0);
+  if (wantDpi > 0) lcd.dpi = clamp(Math.round(wantDpi), 120, 640);
 
   return {
     memoryMB,

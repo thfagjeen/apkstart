@@ -33,6 +33,18 @@ const ICON_DIR = path.join(DATA_DIR, 'icons');
 const APK_DIR = path.join(DATA_DIR, 'apks');
 const APPS_FILE = path.join(DATA_DIR, 'apps.json');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+const DEVICES_DIR = path.join(DATA_DIR, 'devices');
+
+/**
+ * 设备管理器：id 会拼进文件路径、AVD 名和 shell 命令，所以只认这一种格式。
+ * default = 原来唯一的那台（配置仍在 settings.json，AVD 仍叫 apkstart）。
+ */
+const DEVICE_ID = /^(default|dev[0-9a-f]{8})$/;
+/** 属于「某一台设备」的设置项；其它设置全部设备共用 */
+const DEVICE_KEYS = {
+  engine: ['androidApi', 'autoMemory', 'memoryMB', 'cores', 'dataPartitionGB', 'gpuMode', 'renderSize', 'lcdDensity', 'fps'],
+  display: ['landscape', 'orientationMode', 'tabletMode'],
+};
 
 const DEFAULT_SETTINGS = {
   // ApkStart interface language. English is the default; Android's system
@@ -40,6 +52,8 @@ const DEFAULT_SETTINGS = {
   language: 'en',
   adbPath: '',
   device: '127.0.0.1:5555',
+  // 当前使用的设备（设备管理器），其它设备的配置在 devices/<id>/config.json
+  activeDevice: 'default',
   /**
    * 驱动（兼容补丁）扩展：用户自己写的 JSON 补丁放在数据目录的 drivers/ 下。
    * 这里只记「被用户关掉的 id」——默认全开，坏了能一键关，不用删文件。
@@ -82,6 +96,8 @@ const DEFAULT_SETTINGS = {
     dataPartitionGB: 0,
     // 渲染分辨率：越低越流畅、越省电；auto = 按加速状态选 720x1280 / 540x960
     renderSize: 'auto',
+    lcdDensity: 0,           // 屏幕 DPI，0 = 按分辨率自动推导
+    fps: 60,                 // 屏幕刷新率（-vsync-rate）
     // 网络加速：给模拟器指定国内公共 DNS。安卓默认的 10.0.2.3 要走主机 DNS，
     // VPN / 公司网 / 某些运营商下解析会拖到几百毫秒，视频类应用首屏会明显发卡。
     fastDns: true,
@@ -269,13 +285,42 @@ function resourcePreset(mode) {
   }
 }
 
+function deviceFile(id) {
+  if (!DEVICE_ID.test(String(id))) throw new Error(`invalid device id: ${id}`);
+  return path.join(DEVICES_DIR, id, 'config.json');
+}
+
+/** 取出 source 里属于单台设备的那些键 */
+function pickDeviceKeys(source) {
+  const out = {};
+  for (const [section, keys] of Object.entries(DEVICE_KEYS)) {
+    out[section] = {};
+    for (const k of keys) {
+      if (source && source[section] && source[section][k] !== undefined) out[section][k] = source[section][k];
+    }
+  }
+  return out;
+}
+
 const store = {
-  DATA_DIR, ICON_DIR, APK_DIR,
+  DATA_DIR, ICON_DIR, APK_DIR, DEVICES_DIR, DEVICE_ID,
   // 商店（MSIX）打包版标记：main.js 据此关掉自更新、跳过需要管理员权限的内核驱动安装
   STORE_BUILD,
 
+  /** 当前设备的生效设置 = settings.json + 该设备的覆盖项 */
   getSettings() {
+    const s = store.getBaseSettings();
+    const cfg = s.activeDevice === 'default' ? null : store.readDevice(s.activeDevice);
+    // 配置丢失/损坏时退回默认设备，绝不拿别人的设置去开一台来历不明的 AVD
+    if (!cfg) return { ...s, activeDevice: 'default' };
+    const own = pickDeviceKeys(cfg);
+    return { ...s, engine: { ...s.engine, ...own.engine }, display: { ...s.display, ...own.display } };
+  },
+
+  /** 只读 settings.json（默认设备的视角） */
+  getBaseSettings() {
     const s = deepMerge(DEFAULT_SETTINGS, readJson(SETTINGS_FILE, {}));
+    if (!DEVICE_ID.test(String(s.activeDevice))) s.activeDevice = 'default';
     /**
      * 0.5.6 起没有第三方底座了：老配置里的 mode=mumu / fydeos / attach，
      * 或者手改出来的任何其它值，一律当 builtin 处理，并把残留的第三方字段删掉。
@@ -328,13 +373,60 @@ const store = {
   },
 
   saveSettings(patch) {
-    const next = deepMerge(this.getSettings(), patch);
+    // 换设备只能走 setActiveDevice（要先停机）
+    const { activeDevice: _ignored, ...rest } = patch || {};
+    const next = deepMerge(this.getSettings(), rest);
     // 只改了「资源策略」时，把它翻译成具体的三个开关，避免两套配置各说各话
     if (patch && patch.engine && patch.engine.resourceMode) {
       Object.assign(next.engine, resourcePreset(next.engine.resourceMode));
     }
-    writeJson(SETTINGS_FILE, next);
+    if (next.activeDevice === 'default') {
+      writeJson(SETTINGS_FILE, next);
+    } else {
+      // 设备专属项写进该设备的 config.json，settings.json 里保留默认设备原来的值
+      const base = pickDeviceKeys(this.getBaseSettings());
+      this.writeDevice(next.activeDevice, { ...this.readDevice(next.activeDevice), ...pickDeviceKeys(next) });
+      writeJson(SETTINGS_FILE, {
+        ...next, engine: { ...next.engine, ...base.engine }, display: { ...next.display, ...base.display },
+      });
+    }
     return next;
+  },
+
+  readDevice(id) {
+    return readJson(deviceFile(id), null);
+  },
+
+  writeDevice(id, cfg) {
+    const file = deviceFile(id);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    writeJson(file, { ...cfg, id });
+  },
+
+  /** 某台设备的专属设置（不管它是不是当前设备） */
+  getDeviceSpec(id) {
+    const base = pickDeviceKeys(this.getBaseSettings());
+    if (id === 'default') return base;
+    const own = pickDeviceKeys(this.readDevice(id));
+    return { engine: { ...base.engine, ...own.engine }, display: { ...base.display, ...own.display } };
+  },
+
+  setDeviceSpec(id, spec) {
+    const own = pickDeviceKeys(spec);
+    const merge = (cur) => ({
+      ...cur,
+      engine: { ...(cur && cur.engine), ...own.engine },
+      display: { ...(cur && cur.display), ...own.display },
+    });
+    if (id === 'default') {
+      ensureDirs();
+      writeJson(SETTINGS_FILE, merge(readJson(SETTINGS_FILE, {})));
+    } else this.writeDevice(id, merge(this.readDevice(id)));
+  },
+
+  setActiveDevice(id) {
+    if (id !== 'default' && !this.readDevice(id)) throw new Error(`unknown device: ${id}`);
+    writeJson(SETTINGS_FILE, { ...readJson(SETTINGS_FILE, {}), activeDevice: id });
   },
 
   getApps() {

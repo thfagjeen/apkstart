@@ -916,6 +916,160 @@ function showWindow() {
   mainWindow.focus();
 }
 
+// ---------------- 设备管理器 ----------------
+
+let deviceWindow = null;
+
+function openDeviceManager() {
+  if (deviceWindow && !deviceWindow.isDestroyed()) {
+    if (deviceWindow.isMinimized()) deviceWindow.restore();
+    deviceWindow.show();
+    deviceWindow.focus();
+    return;
+  }
+  deviceWindow = new BrowserWindow({
+    width: 1040,
+    height: 740,
+    minWidth: 780,
+    minHeight: 520,
+    show: false,
+    backgroundColor: '#f4f7f5',
+    autoHideMenuBar: true,
+    icon: nativeImage.createFromBuffer(ICON_PNG),
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      spellcheck: false,
+    },
+  });
+  deviceWindow.on('closed', () => { deviceWindow = null; });
+  deviceWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  deviceWindow.webContents.on('will-navigate', (e) => e.preventDefault());
+  deviceWindow.once('ready-to-show', () => deviceWindow && deviceWindow.show());
+  deviceWindow.loadFile(path.join(__dirname, 'ui', 'devices.html'));
+}
+
+function registerDeviceIpc() {
+  const devices = require('./core/devices');
+  const doctor = require('./core/doctor');
+  const resources = require('./core/resources');
+  const avdHome = () => runtime.provisioner.paths().avdHome;
+  const T = (zh, en, th) => {
+    const lang = store.getSettings().language;
+    return lang === 'zh-CN' ? zh : (lang === 'th' ? th : en);
+  };
+  const ask = async (message, detail, ok) => {
+    const { response } = await dialog.showMessageBox(deviceWindow || mainWindow || undefined, {
+      type: 'warning', message, detail, buttons: [T('取消', 'Cancel', 'ยกเลิก'), ok],
+      defaultId: 0, cancelId: 0, noLink: true,
+    });
+    return response === 1;
+  };
+  /** 会让正在跑的应用退出的操作：先问一声，再关应用窗口 */
+  const closeApps = async () => {
+    const running = [...new Set([...(runtime.activeApps || []), ...(appWin && appWin.isOpen ? [appWin.pkg] : [])])];
+    if (!running.length) return true;
+    const ok = await ask(
+      T('正在运行的应用会被关闭', 'Running apps will be closed', 'แอปที่กำลังทำงานจะถูกปิด'),
+      T('请先保存应用里的内容。', 'Save your work in those apps first.', 'กรุณาบันทึกงานในแอปก่อน'),
+      T('继续', 'Continue', 'ดำเนินการต่อ'),
+    );
+    if (!ok) return false;
+    for (const pkg of running) {
+      // eslint-disable-next-line no-await-in-loop
+      await stopApp(pkg);
+    }
+    return true;
+  };
+  const boot = () => runtime.ensure({ onLog: (m) => send('runtime:log', m) });
+  const handle = (channel, fn) => ipcMain.handle(channel, async (_e, payload) => {
+    try {
+      return { ok: true, ...(await fn(payload || {})) };
+    } catch (e) {
+      appLog(`${channel} failed: ${e.message}`);
+      return { ok: false, error: e.message, needMB: e.needMB, freeMB: e.freeMB };
+    }
+  });
+
+  ipcMain.handle('devices:open', () => openDeviceManager());
+
+  handle('devices:list', async () => {
+    const s = store.getSettings();
+    const online = await runtime.client().isOnline().catch(() => false);
+    return {
+      language: s.language,
+      activeDevice: s.activeDevice,
+      running: online,
+      devices: devices.list(),
+      presets: devices.PRESETS,
+      fpsChoices: devices.FPS_CHOICES,
+      host: resources.hostProfile(),
+      images: Object.fromEntries(['34', '36'].map((api) => [api, !!runtime.provisioner.playImageInfo(api).ok])),
+      dataInfo: runtime.emulator.dataInfo(),
+    };
+  });
+
+  handle('devices:create', ({ name, preset }) => ({ id: devices.create({ name, preset }) }));
+
+  // restart 只对当前设备有意义：停机 → 写配置 → 再开机
+  handle('devices:save', async ({ id, input, restart }) => {
+    if (!restart || id !== store.getSettings().activeDevice) {
+      await runtime.deviceOp(() => devices.save(id, input), { stop: false });
+      return {};
+    }
+    if (!(await closeApps())) return { cancelled: true };
+    await runtime.deviceOp(() => devices.save(id, input));
+    const r = await boot();
+    if (!r.ok) throw new Error(r.error);
+    return {};
+  });
+
+  handle('devices:switch', async ({ id }) => {
+    if (id === store.getSettings().activeDevice) {
+      const r = await boot();
+      if (!r.ok) throw new Error(r.error);
+      return {};
+    }
+    if (!devices.list().some((d) => d.id === id)) throw new Error(`unknown device: ${id}`);
+    if (!(await closeApps())) return { cancelled: true };
+    await runtime.deviceOp(() => store.setActiveDevice(id));
+    appLog(`device switched -> ${id}`);
+    const r = await boot();
+    if (!r.ok) throw new Error(r.error);
+    return {};
+  });
+
+  handle('devices:clone', async ({ id, name }) => {
+    // 只有复制「正在用的那台」才需要停机
+    const stop = id === store.getSettings().activeDevice;
+    if (stop && !(await closeApps())) return { cancelled: true };
+    const copy = () => devices.clone(id, {
+      name,
+      avdHome: avdHome(),
+      qemuImg: path.join(path.dirname(runtime.emulator.locate().emulatorExe), 'qemu-img.exe'),
+      freeMB: doctor.freeDiskMB(avdHome()),
+    });
+    return { id: await runtime.deviceOp(copy, { stop }) };
+  });
+
+  handle('devices:remove', async ({ id }) => {
+    const target = devices.list().find((d) => d.id === id);
+    if (!target) throw new Error(`unknown device: ${id}`);
+    const ok = await ask(
+      T(`删除设备「${target.name}」？`, `Delete device "${target.name}"?`, `ลบอุปกรณ์ "${target.name}" หรือไม่?`),
+      T('该设备里安装的应用和数据会被永久删除，无法撤销。',
+        'All apps and data on this device will be permanently deleted. This cannot be undone.',
+        'แอปและข้อมูลทั้งหมดในอุปกรณ์นี้จะถูกลบถาวร ย้อนกลับไม่ได้'),
+      T('删除', 'Delete', 'ลบ'),
+    );
+    if (!ok) return { cancelled: true };
+    await runtime.deviceOp(() => devices.remove(id, { avdHome: avdHome() }), { stop: false });
+    return {};
+  });
+}
+
 // ---------------- 内置使用手册 ----------------
 
 let manualWindow = null;
@@ -1155,6 +1309,7 @@ function buildTray() {
       { label: T('重建桌面/开始菜单快捷方式', 'Rebuild desktop/Start menu shortcuts', 'สร้างทางลัดบนเดสก์ท็อปและเมนูเริ่มใหม่'), click: () => { installer.ensureShortcuts().catch(() => {}); } },
       { label: T('同步共享目录', 'Sync shared folder', 'ซิงก์โฟลเดอร์แชร์'), click: () => sharer.sync() },
       { label: T('设置', 'Settings', 'การตั้งค่า'), click: () => { showWindow(); send('ui:navigate', 'settings'); } },
+      { label: T('设备管理器', 'Device Manager', 'ตัวจัดการอุปกรณ์'), click: () => openDeviceManager() },
       {
         label: updateInfo && updateInfo.hasUpdate
           ? T(`发现新版本 ${updateInfo.tag}`, `Update available: ${updateInfo.tag}`, `มีเวอร์ชันใหม่: ${updateInfo.tag}`)
@@ -1636,6 +1791,7 @@ function startNotifier() {
 // ---------------- IPC ----------------
 
 function registerIpc() {
+  registerDeviceIpc();
   ipcMain.handle('app:info', () => ({    version: app.getVersion(),
     isDev: IS_DEV,
     dataDir: store.DATA_DIR,
@@ -2253,7 +2409,7 @@ function registerIpc() {
   ipcMain.handle('runtime:usage', () => runtime.usage());
 
   // 通用确认框（渲染层统一走这里，避免各处自己拼 dialog 文案）
-  ipcMain.handle('app:confirm', async (_e, opts = {}) => {
+  ipcMain.handle('app:confirm', async (e, opts = {}) => {
     const lang = store.getSettings().language;
     const english = lang !== 'zh-CN';
     const th = lang === 'th';
@@ -2261,7 +2417,7 @@ function registerIpc() {
     const buttons = Array.isArray(opts.buttons) && opts.buttons.length === 2
       ? opts.buttons
       : [th ? 'ยกเลิก' : (english ? 'Cancel' : '取消'), opts.okLabel || (th ? 'ตกลง' : (english ? 'OK' : '确定'))];
-    const { response } = await dialog.showMessageBox(mainWindow || undefined, {
+    const { response } = await dialog.showMessageBox(BrowserWindow.fromWebContents(e.sender) || mainWindow || undefined, {
       type: opts.type || 'question',
       title: opts.title || (th ? 'ยืนยัน' : (english ? 'Confirm' : '确认')),
       message: opts.message || '',
